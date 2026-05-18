@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "desktop-agent-poc"
+version = "0.2.0"
+description = "Windows desktop automation agent — UIA + Set-of-Marks + AWS Bedrock (Claude Sonnet 4.6)"
+requires-python = ">=3.10"
+readme = "README.md"
+dependencies = [
+    "boto3>=1.35.0",
+    "python-dotenv>=1.0.1",
+    "Pillow>=10.4.0",
+    "mss>=9.0.2",
+    "uiautomation>=2.0.20 ; sys_platform == 'win32'",
+    "pyautogui>=0.9.54",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+]
+
+[project.scripts]
+desktop-agent = "desktop_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

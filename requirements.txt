@@ -1,0 +1,10 @@
+boto3>=1.35.0
+python-dotenv>=1.0.1
+Pillow>=10.4.0
+mss>=9.0.2
+uiautomation>=2.0.20 ; sys_platform == "win32"
+pyautogui>=0.9.54
+
+# Live monitoring dashboard (optional but enabled by default)
+fastapi>=0.115.0
+uvicorn>=0.30.0

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime
+runs/
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Archived TypeScript implementation (kept for reference)
+archive-ts/node_modules/
+archive-ts/runs/
