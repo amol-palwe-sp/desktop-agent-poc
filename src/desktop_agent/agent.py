@@ -24,7 +24,9 @@ from .logger import RunLogger
 from .observer import Observer
 from .operator import Operator
 from .prompts import SYSTEM_PROMPT, build_user_message
-from .types import Action, ActionDone, ActionError, UIAElement
+from .types import Action, ActionDone, ActionError, ActionOutcome, Observation, UIAElement
+from .verification import Verifier
+from .wait import SmartWait
 
 
 # How many recent actions to feed back into the prompt as context.
@@ -34,6 +36,20 @@ _STUCK_THRESHOLD = 3
 # Tighter threshold for invoke on a TreeItem — single-clicking a tree row
 # rarely needs a second attempt; escalate to "try something different" sooner.
 _STUCK_THRESHOLD_TREE_INVOKE = 2
+# How many consecutive `no_change` verification outcomes on element-targeted
+# actions before we fire the stuck warning. Two (not one) gives the verifier
+# room to be uncertain on a single step — important because tiny pixel
+# changes (single-char types, focus rings) can read as no_change at our
+# coarse similarity resolution.
+_STUCK_NO_CHANGE_OUTCOMES = {"no_change"}
+_STUCK_NO_CHANGE_RUN = 2
+
+# Verification outcomes that are worth showing to Claude in the prompt
+# history. `success` / `unknown` are kept in the structured log but stripped
+# from the prompt — surfacing them either flooded the context with noise
+# (`verify: success` after every step) or, worse, falsely reported `no_change`
+# from full-screen similarity when ValuePattern wasn't available.
+_VERIFY_OUTCOMES_TO_SURFACE = {"no_change", "major_change", "partial"}
 
 
 @dataclass
@@ -56,6 +72,8 @@ class DesktopAgent:
         annotator: Annotator,
         operator: Operator,
         run_logger: RunLogger,
+        smart_wait: SmartWait | None = None,
+        verifier: Verifier | None = None,
     ) -> None:
         self.goal = goal
         self.config = config
@@ -64,14 +82,20 @@ class DesktopAgent:
         self.annotator = annotator
         self.operator = operator
         self.run_logger = run_logger
+        self.smart_wait = smart_wait
+        self.verifier = verifier
 
         self._stop_requested = False
         self._total_input_tokens = 0
         self._total_output_tokens = 0
 
-        # Rolling history of recent actions for stuck-detection + prompt context.
-        # Each entry is (signature, human_description, result_msg).
-        self._history: deque[tuple[str, str, str]] = deque(maxlen=_HISTORY_WINDOW)
+        # Rolling history of recent (signature, description, result_msg, outcome).
+        # `outcome` is the verification classification; "" when not verified.
+        self._history: deque[tuple[str, str, str, str]] = deque(maxlen=_HISTORY_WINDOW)
+
+        # Element-set fingerprint from the previous observation, used to
+        # populate the "+N new / -M removed" hint in the next prompt.
+        self._prev_element_signatures: set[tuple] | None = None
 
         # Where we drop annotated screenshots for offline debugging
         self._artifacts_dir = config.log_file.parent / "artifacts"
@@ -97,7 +121,8 @@ class DesktopAgent:
             step_started = time.time()
 
             try:
-                observation = self.observer.observe()
+                observation = self.observer.observe(goal=self.goal)
+                self._diff_against_prev(observation)
                 observation = self.annotator.annotate(observation)
             except Exception as exc:  # noqa: BLE001
                 logger.error("Observation failed: %s", exc)
@@ -108,8 +133,8 @@ class DesktopAgent:
                 self._save_artifact(step, observation.annotated_png)
 
             history_lines = [
-                f"{desc} -> {result}"
-                for _sig, desc, result in self._history
+                _format_history_entry(desc, result, outcome)
+                for _sig, desc, result, outcome in self._history
             ]
             stuck_warning = self._stuck_warning()
 
@@ -170,11 +195,68 @@ class DesktopAgent:
                     f"parse_error:{step}",
                     f"[parse error] {action.message[:80]}",
                     "no action executed — model must retry with a valid JSON action",
+                    "",
                 ))
                 continue
 
+            # Immediate-repeat guard — if the model just successfully ran this
+            # exact action on the previous step, don't run it again. This is
+            # the safety net behind the verifier fix: when type/invoke worked
+            # but the model can't tell from the legend (e.g. ValuePattern
+            # unavailable so the field's filled state isn't visible), it
+            # tends to retry. A retried `type` with clear_first racing focus
+            # is exactly how we get "adminadminadmin".
+            #
+            # For `select`, we also skip when the previous outcome was "skipped"
+            # (i.e. a chain of identical select retries gets suppressed in full).
+            current_sig = _action_signature(action)
+            if self._history:
+                prev_sig, _prev_desc, _prev_res, prev_outcome = self._history[-1]
+                is_select_repeat = (
+                    current_sig == prev_sig
+                    and current_sig.startswith("select:")
+                    and prev_outcome in {"success", "skipped", "unknown"}
+                )
+                is_type_repeat = (
+                    current_sig == prev_sig
+                    and prev_outcome == "success"
+                    and _is_element_targeted_sig(current_sig)
+                    and not current_sig.startswith("select:")
+                )
+                if is_select_repeat or is_type_repeat:
+                    skip_msg = (
+                        "skipped: this exact select was already executed on the "
+                        "previous step. Check the screenshot — if the value is "
+                        "visible, it IS set. Move on to the next field."
+                        if current_sig.startswith("select:")
+                        else
+                        "skipped: this exact action just succeeded on the "
+                        "previous step. Move on to the next field / step of the goal."
+                    )
+                    logger.warn("Skipping immediate repeat: %s", current_sig)
+                    self.run_logger.log(
+                        "skip_repeat", step=step, signature=current_sig, action=dataclasses.asdict(action),
+                    )
+                    self._history.append((current_sig, _describe_action(action), skip_msg, "skipped"))
+                    time.sleep(self.config.agent_step_delay_sec)
+                    continue
+
             # Execute against the actual desktop
             lookup: dict[int, UIAElement] = {el.index: el for el in observation.elements}
+
+            # Snapshot pre-state for post-action verification
+            pre_state = None
+            if self.verifier is not None:
+                try:
+                    pre_state = self.verifier.capture_pre(
+                        screenshot_png=observation.screenshot_png,
+                        elements=observation.elements,
+                        action=action,
+                        lookup=lookup,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Verifier pre-capture failed: %s", exc)
+
             result_msg: str
             try:
                 result_msg = self.operator.execute(action, lookup)
@@ -186,7 +268,53 @@ class DesktopAgent:
                 self.run_logger.log("step_error", step=step, phase="execute", error=str(exc))
                 # Don't abort — the next turn might recover via a different action
 
-            self._history.append((_action_signature(action), _describe_action(action), result_msg))
+            # Smart wait — block until the UI stops changing (or we time out).
+            if self.smart_wait is not None:
+                try:
+                    wr = self.smart_wait.wait(action=action)
+                    self.run_logger.log(
+                        "wait", step=step,
+                        stabilized=wr.stabilized,
+                        elapsed_ms=wr.elapsed_ms,
+                        polls=wr.polls,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("SmartWait failed: %s", exc)
+
+            # Post-action verification — classify what actually happened.
+            # The full classification is kept on the history tuple (for stuck
+            # detection) but only "problem" outcomes are surfaced in the
+            # prompt; success/unknown would only confuse Claude.
+            outcome_tag = ""
+            if self.verifier is not None and pre_state is not None:
+                try:
+                    outcome = self._run_verification(
+                        pre_state=pre_state,
+                        action=action,
+                        lookup=lookup,
+                    )
+                    outcome_tag = outcome.classification
+                    self.run_logger.log(
+                        "verify", step=step,
+                        classification=outcome.classification,
+                        similarity=round(outcome.similarity, 3),
+                        delta=outcome.element_count_delta,
+                        notes=outcome.notes,
+                    )
+                    if outcome.classification in _VERIFY_OUTCOMES_TO_SURFACE:
+                        if outcome.notes:
+                            result_msg = f"{result_msg} | verify: {outcome.classification} ({outcome.notes})"
+                        else:
+                            result_msg = f"{result_msg} | verify: {outcome.classification}"
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Verification failed: %s", exc)
+
+            self._history.append((
+                _action_signature(action),
+                _describe_action(action),
+                result_msg,
+                outcome_tag,
+            ))
 
             time.sleep(self.config.agent_step_delay_sec)
 
@@ -205,17 +333,55 @@ class DesktopAgent:
         print("\r[info] Starting now.           ")
 
     def _stuck_warning(self) -> str | None:
-        """Return a warning string if the last N actions are identical, else None.
+        """Return a warning string when the agent is making no progress.
 
-        Uses a tighter threshold for TreeItem invokes — clicking a tree row once
-        is almost always enough; a second identical click means we're stuck and
-        should immediately try the Text sibling or double_click instead.
+        Three escalation tiers, from cheapest signal to most patient:
+          1. `_STUCK_NO_CHANGE_RUN` consecutive `no_change` outcomes on
+             element-targeted actions. Requires 2 (not 1) so a single
+             ambiguous verifier verdict can't fire a false stuck warning.
+          2. Two identical invoke-on-TreeItem signatures in a row.
+          3. Three identical signatures of any kind in a row.
         """
         history = list(self._history)
         if not history:
             return None
 
-        # Check each threshold independently, starting with the tighter one.
+        # Tier 1 — N consecutive no_change verdicts on element-targeted actions.
+        consecutive = 0
+        last_desc = ""
+        for sig, desc, _res, outcome in reversed(history):
+            if outcome in _STUCK_NO_CHANGE_OUTCOMES and _is_element_targeted_sig(sig):
+                consecutive += 1
+                if not last_desc:
+                    last_desc = desc
+            else:
+                break
+        if consecutive >= _STUCK_NO_CHANGE_RUN:
+            return (
+                f"The last {consecutive} element-targeted actions (most recent: "
+                f"'{last_desc}') produced NO visible change. Do not repeat them. "
+                "Pick a different element, switch from invoke→double_click (or "
+                "vice versa), try a keyboard shortcut, or scroll to reveal more "
+                "of the screen."
+            )
+
+        combo_warning = _combo_invoke_stuck_warning(history)
+        if combo_warning:
+            return combo_warning
+
+        checkbox_warning = _checkbox_invoke_stuck_warning(history)
+        if checkbox_warning:
+            return checkbox_warning
+
+        select_warning = _select_repeat_stuck_warning(history)
+        if select_warning:
+            return select_warning
+
+        combo_element_warning = _combo_element_overuse_warning(history)
+        if combo_element_warning:
+            return combo_element_warning
+
+        # Tier 2 / 3 — repeated signature tiers.
         for threshold, label in (
             (_STUCK_THRESHOLD_TREE_INVOKE, "tree_invoke"),
             (_STUCK_THRESHOLD, "general"),
@@ -224,14 +390,12 @@ class DesktopAgent:
                 continue
             recent = history[-threshold:]
             first_sig = recent[0][0]
-            if not all(sig == first_sig for sig, _desc, _res in recent):
+            if not all(item[0] == first_sig for item in recent):
                 continue
 
             repeated_sig = first_sig
             repeated_desc = recent[-1][1]
 
-            # Only apply the tighter threshold to invoke-on-element actions
-            # (signature looks like "invoke:53"). General threshold applies to all.
             if label == "tree_invoke" and not repeated_sig.startswith("invoke:"):
                 continue
 
@@ -250,6 +414,41 @@ class DesktopAgent:
                 "keyboard shortcut, scroll first, or click_xy on a clearly visible UI region."
             )
         return None
+
+    # ── verification + diff helpers ─────────────────────────────────────────
+
+    def _run_verification(
+        self,
+        *,
+        pre_state,
+        action: Action,
+        lookup: dict[int, UIAElement],
+    ) -> ActionOutcome:
+        """Capture a post screenshot and ask the verifier to classify the diff."""
+        assert self.verifier is not None
+        post_png, _w, _h = Observer.screenshot()
+        return self.verifier.verify(
+            pre=pre_state,
+            post_screenshot_png=post_png,
+            post_elements=list(lookup.values()),
+            action=action,
+            lookup=lookup,
+        )
+
+    def _diff_against_prev(self, observation: Observation) -> None:
+        """Populate metadata.{new,removed}_elements_since_last from the prior set."""
+        signatures = {
+            (el.control_type, el.name.lower(), el.rect.left // 20, el.rect.top // 20)
+            for el in observation.elements
+        }
+        if self._prev_element_signatures is not None:
+            observation.metadata.new_elements_since_last = len(
+                signatures - self._prev_element_signatures
+            )
+            observation.metadata.removed_elements_since_last = len(
+                self._prev_element_signatures - signatures
+            )
+        self._prev_element_signatures = signatures
 
     def _save_artifact(self, step: int, annotated_png: bytes) -> None:
         try:
@@ -298,6 +497,111 @@ def _bucket(v: int) -> int:
     return (v // _COORD_BUCKET) * _COORD_BUCKET
 
 
+def _checkbox_invoke_stuck_warning(
+    history: list[tuple[str, str, str, str]],
+) -> str | None:
+    """Detect repeated invoke on the same CheckBox without checking it."""
+    recent = history[-6:]
+    invoke_counts: dict[str, int] = {}
+    for sig, desc, _res, _out in recent:
+        if not sig.startswith("invoke:") or "CheckBox" not in desc:
+            continue
+        target = sig.split(":", 1)[1]
+        invoke_counts[target] = invoke_counts.get(target, 0) + 1
+
+    for target, count in invoke_counts.items():
+        if count >= 2:
+            return (
+                f"You have used invoke on CheckBox [{target}] {count} times recently "
+                "without seeing [Checked] in the legend. STOP using invoke on CheckBoxes. "
+                f'Use {{"action": "toggle", "target": {target}}} on the CheckBox from the '
+                "CURRENT legend, confirm [Checked], then invoke OK to close the dialog."
+            )
+    return None
+
+
+def _combo_element_overuse_warning(
+    history: list[tuple[str, str, str, str]],
+) -> str | None:
+    """Fire when >3 actions of any kind target the same element within 5 steps.
+
+    Catches the pattern where the model alternates between select / invoke /
+    click_xy on the same ComboBox index without making progress.
+    """
+    recent = history[-5:]
+    element_counts: dict[str, int] = {}
+    for sig, _desc, _res, _out in recent:
+        if not _is_element_targeted_sig(sig):
+            continue
+        # For select/invoke/toggle, the element index is after the first colon.
+        # For type, it's also the first field. Skip type since it's intentional repeat.
+        if sig.startswith("type:"):
+            continue
+        parts = sig.split(":")
+        if len(parts) >= 2:
+            el_key = parts[1]  # e.g. "169"
+            element_counts[el_key] = element_counts.get(el_key, 0) + 1
+
+    for el_key, count in element_counts.items():
+        if count > 3:
+            return (
+                f"You have targeted element [{el_key}] {count} times in the last 5 steps "
+                "using various actions. Look at the screenshot — if the field already "
+                "shows the correct value, it IS set (legend may be stale). Stop targeting "
+                "this element and move to the next unfilled field in the goal."
+            )
+    return None
+
+
+def _select_repeat_stuck_warning(
+    history: list[tuple[str, str, str, str]],
+) -> str | None:
+    """Detect repeated select on the same ComboBox without progressing."""
+    recent = history[-8:]
+    select_counts: dict[str, int] = {}
+    for sig, _desc, _res, _out in recent:
+        if not sig.startswith("select:"):
+            continue
+        select_counts[sig] = select_counts.get(sig, 0) + 1
+
+    for sig, count in select_counts.items():
+        if count >= 2:
+            parts = sig.split(":", 2)
+            target = parts[1] if len(parts) > 1 else "?"
+            text = parts[2] if len(parts) > 2 else ""
+            return (
+                f'You have used select on element [{target}] with text "{text}" '
+                f"{count} times recently. If the screenshot already shows that "
+                "option in the field, STOP re-selecting. Move to the next unfilled "
+                "field or the next step of the goal."
+            )
+    return None
+
+
+def _combo_invoke_stuck_warning(
+    history: list[tuple[str, str, str, str]],
+) -> str | None:
+    """Detect open/click cycles on the same ComboBox via repeated `invoke`."""
+    recent = history[-6:]
+    invoke_counts: dict[str, int] = {}
+    for sig, _desc, _res, _out in recent:
+        if not sig.startswith("invoke:"):
+            continue
+        target = sig.split(":", 1)[1]
+        invoke_counts[target] = invoke_counts.get(target, 0) + 1
+
+    for target, count in invoke_counts.items():
+        if count >= 3:
+            return (
+                f"You have used invoke on element [{target}] {count} times recently "
+                "without completing the dropdown. STOP using invoke on ComboBoxes. "
+                f'Use {{"action": "select", "target": {target}, "text": "<option>"}} '
+                "on the ComboBox index from the CURRENT legend, then move on when "
+                'value="..." shows the chosen option.'
+            )
+    return None
+
+
 def _action_signature(action: Action) -> str:
     """Stable identity used for stuck detection.
 
@@ -323,7 +627,35 @@ def _action_signature(action: Action) -> str:
         return f"double_click_xy:{_bucket(action.x)},{_bucket(action.y)}"
     if kind == "scroll":
         return f"scroll:{action.target}:{action.direction}:{action.amount}"
+    if kind == "select":
+        return f"select:{action.target}:{action.text.strip().lower()}"
+    if kind == "toggle":
+        return f"toggle:{action.target}"
     return kind
+
+
+def _format_history_entry(desc: str, result: str, outcome: str) -> str:
+    """One-line summary of a past action.
+
+    Verification outcome is appended only when it indicates a real problem
+    (`no_change`, `major_change`, `partial`). Routine `success`/`unknown`
+    tags are stripped to keep the prompt history low-noise.
+    """
+    if outcome in _VERIFY_OUTCOMES_TO_SURFACE:
+        return f"{desc} -> {result} [{outcome}]"
+    return f"{desc} -> {result}"
+
+
+def _is_element_targeted_sig(sig: str) -> bool:
+    """True if the signature references a specific [N] element."""
+    return (
+        sig.startswith("invoke:")
+        or sig.startswith("type:")
+        or         sig.startswith("select:")
+        or sig.startswith("toggle:")
+        or sig.startswith("double_click:")
+        or (sig.startswith("scroll:") and not sig.startswith("scroll:-1:"))
+    )
 
 
 def _describe_action(action: Action) -> str:
@@ -343,6 +675,11 @@ def _describe_action(action: Action) -> str:
         return f"double_click {loc} - {action.reason}"
     if kind == "scroll":
         return f"scroll {action.direction} amount={action.amount} target={action.target} - {action.reason}"
+    if kind == "select":
+        snippet = (action.text[:40] + "...") if len(action.text) > 40 else action.text
+        return f'select [{action.target}] "{snippet}" - {action.reason}'
+    if kind == "toggle":
+        return f"toggle [{action.target}] - {action.reason}"
     if kind == "done":
         return f"DONE - {action.message}"
     if kind == "error":
