@@ -322,6 +322,8 @@ _DASHBOARD_HTML = """\
       if (!a) return '(no action)';
       const k = a.kind;
       if (k === 'invoke')   return `invoke [${a.target}]`;
+      if (k === 'select')   return `select [${a.target}] "${a.text}"`;
+      if (k === 'toggle')   return `toggle [${a.target}]`;
       if (k === 'type')     return `type [${a.target}] "${a.text}"${a.submit ? ' +Enter' : ''}`;
       if (k === 'key')      return `key ${a.keys}`;
       if (k === 'click_xy') return `click_xy (${a.x},${a.y})`;

@@ -30,9 +30,22 @@ class Config:
     agent_screenshot_max_width: int
     agent_startup_delay_sec: int
 
-    # Set-of-Marks annotation
+    # Set-of-Marks annotation + observation pipeline
     som_min_element_size: int
-    som_max_elements: int
+    som_max_elements: int  # baseline cap; dynamic cap can grow up to som_hard_max_elements
+    som_hard_max_elements: int  # absolute ceiling for very busy screens
+    som_filter_depth_limit: int  # don't recurse past this depth in the UIA tree
+    som_filter_skip_disabled: bool  # drop disabled elements unless goal-relevant
+    som_dynamic_cap: bool  # disable to force the legacy fixed-cap behavior
+    som_filter_profile: str  # "default" or "complex" — tunes aggressiveness
+    som_ocr_enabled: bool  # OCR fallback for unnamed interactables (P1)
+    som_ocr_max_calls: int  # cap OCR calls per observation (cost guard)
+
+    # Post-action stabilization + verification
+    agent_smart_wait_enabled: bool
+    agent_smart_wait_timeout_sec: float
+    agent_smart_wait_stable_ms: int
+    agent_verification_enabled: bool
 
     # Logging
     log_file: Path
@@ -93,6 +106,17 @@ def load_config() -> Config:
         agent_startup_delay_sec=_int("AGENT_STARTUP_DELAY_SEC", 5),
         som_min_element_size=_int("SOM_MIN_ELEMENT_SIZE", 8),
         som_max_elements=_int("SOM_MAX_ELEMENTS", 80),
+        som_hard_max_elements=_int("SOM_HARD_MAX_ELEMENTS", 150),
+        som_filter_depth_limit=_int("SOM_FILTER_DEPTH_LIMIT", 15),
+        som_filter_skip_disabled=_bool("SOM_FILTER_SKIP_DISABLED", True),
+        som_dynamic_cap=_bool("SOM_DYNAMIC_CAP", True),
+        som_filter_profile=os.getenv("SOM_FILTER_PROFILE", "default"),
+        som_ocr_enabled=_bool("SOM_OCR_ENABLED", False),
+        som_ocr_max_calls=_int("SOM_OCR_MAX_CALLS", 10),
+        agent_smart_wait_enabled=_bool("AGENT_SMART_WAIT_ENABLED", True),
+        agent_smart_wait_timeout_sec=_float("AGENT_SMART_WAIT_TIMEOUT_SEC", 3.0),
+        agent_smart_wait_stable_ms=_int("AGENT_SMART_WAIT_STABLE_MS", 300),
+        agent_verification_enabled=_bool("AGENT_VERIFICATION_ENABLED", True),
         log_file=Path(os.getenv("LOG_FILE", "runs/desktop-agent-run.jsonl")),
         save_annotated_screenshots=_bool("SAVE_ANNOTATED_SCREENSHOTS", True),
         web_ui_enabled=_bool("WEB_UI_ENABLED", True),
@@ -100,7 +124,7 @@ def load_config() -> Config:
         web_ui_port=_int("WEB_UI_PORT", 8765),
         app_path=(os.getenv("APP_PATH") or None),
         app_args=_split_args(os.getenv("APP_ARGS", "")),
-        app_launch_wait_sec=_float("APP_LAUNCH_WAIT_SEC", 2.0),
+        app_launch_wait_sec=_float("APP_LAUNCH_WAIT_SEC", 3.0),
         app_close_on_done=_bool("APP_CLOSE_ON_DONE", False),
     )
 

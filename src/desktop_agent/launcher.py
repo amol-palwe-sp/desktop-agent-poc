@@ -53,12 +53,36 @@ class AppLauncher:
         if not self.path:
             return
 
-        exe = Path(self.path).expanduser()
-        if not exe.exists():
-            raise AppLaunchError(f"App path does not exist: {exe}")
+        path_obj = Path(self.path).expanduser()
+        is_msc = path_obj.suffix.lower() == ".msc"
+        is_mmc_exe = path_obj.name.lower() in {"mmc.exe", "mmc"}
 
-        cmd = [str(exe), *self.args]
+        if is_msc:
+            # .msc snap-ins cannot be executed directly (WinError 193) — hand them
+            # to mmc.exe which knows how to host them.
+            cmd = ["mmc.exe", str(path_obj), *self.args]
+            if self.wait_sec < 6.0:
+                logger.info("MMC snap-in detected — bumping launch wait from %.1fs to 6.0s", self.wait_sec)
+                self.wait_sec = 6.0
+            self._title_hint = ""  # mmc.exe windows share the mmc PID, PID-detection works
+        else:
+            exe = path_obj
+            if not exe.exists():
+                raise AppLaunchError(f"App path does not exist: {exe}")
+            if is_mmc_exe and self.wait_sec < 6.0:
+                logger.info("mmc.exe detected — bumping launch wait from %.1fs to 6.0s", self.wait_sec)
+                self.wait_sec = 6.0
+            cmd = [str(exe), *self.args]
+            # Use the exe stem as a rough title hint for UWP apps that spawn a
+            # different PID (e.g. calc.exe → window title contains "Calculator").
+            self._title_hint = exe.stem.lower()
+
         logger.info("Launching app: %s", _format_cmd(cmd))
+
+        # cwd is the directory of the primary executable (first entry in cmd).
+        # For .msc files cmd[0] is "mmc.exe" which lives on PATH — no cwd needed.
+        launch_exe = Path(cmd[0])
+        cwd = str(launch_exe.parent) if launch_exe.is_absolute() and launch_exe.parent.exists() else None
 
         try:
             # On Windows we want the new process detached enough that the agent
@@ -68,7 +92,7 @@ class AppLauncher:
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
                 "stdin": subprocess.DEVNULL,
-                "cwd": str(exe.parent) if exe.parent.exists() else None,
+                "cwd": cwd,
             }
             if os.name == "nt":
                 # New process group so Ctrl+C in our terminal doesn't propagate
@@ -78,7 +102,7 @@ class AppLauncher:
                 )
             self._proc = subprocess.Popen(cmd, **kwargs)
         except OSError as exc:
-            raise AppLaunchError(f"Failed to launch {exe}: {exc}") from exc
+            raise AppLaunchError(f"Failed to launch {cmd[0]}: {exc}") from exc
 
         self._launched = True
         logger.info("App started (pid=%d). Waiting %.1fs for window to appear...",
@@ -86,7 +110,8 @@ class AppLauncher:
 
         # Try the smart wait first (poll UIA for a window owned by our PID),
         # fall back to a flat sleep if uiautomation isn't available.
-        if not self._wait_for_window_uia(self._proc.pid, self.wait_sec):
+        title_hint = getattr(self, "_title_hint", "")
+        if not self._wait_for_window_uia(self._proc.pid, self.wait_sec, title_hint=title_hint):
             time.sleep(self.wait_sec)
 
     def close(self) -> None:
@@ -128,11 +153,15 @@ class AppLauncher:
     # ── helpers ──────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _wait_for_window_uia(pid: int, max_wait_sec: float) -> bool:
+    def _wait_for_window_uia(pid: int, max_wait_sec: float, *, title_hint: str = "") -> bool:
         """Poll the UIA tree until any window owned by `pid` becomes visible.
 
-        Returns True if such a window appeared, False if uiautomation isn't
-        available (caller should fall back to a flat sleep).
+        Falls back to a title-substring match when PID detection fails — useful
+        for UWP apps that spawn a new PID (e.g. calc.exe → "Calculator") and for
+        MMC snap-ins launched from a shell wrapper.
+
+        Returns True if a window appeared (or we exhausted max_wait_sec), False
+        only when uiautomation is unavailable (caller should do a flat sleep).
         """
         try:
             import uiautomation as auto  # type: ignore
@@ -142,6 +171,7 @@ class AppLauncher:
         deadline = time.time() + max_wait_sec
         # tiny initial pause so the process actually starts spawning windows
         time.sleep(0.2)
+        _skip_classes = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}
         while time.time() < deadline:
             try:
                 root = auto.GetRootControl()
@@ -150,6 +180,19 @@ class AppLauncher:
                         if window.ProcessId == pid and not window.IsOffscreen:
                             logger.info("Window detected for pid=%d: '%s'", pid, window.Name)
                             return True
+                        # Title-based fallback for UWP / MMC apps whose windows
+                        # may have a different PID than the launched process.
+                        if title_hint and not window.IsOffscreen:
+                            cls = (window.ClassName or "").strip()
+                            if cls in _skip_classes:
+                                continue
+                            wname = (window.Name or "").lower()
+                            if title_hint in wname:
+                                logger.info(
+                                    "Window detected by title hint '%s' for pid=%d: '%s'",
+                                    title_hint, pid, window.Name,
+                                )
+                                return True
                     except Exception:  # noqa: BLE001
                         continue
             except Exception as exc:  # noqa: BLE001

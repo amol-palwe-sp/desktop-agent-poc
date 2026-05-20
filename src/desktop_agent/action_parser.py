@@ -25,6 +25,8 @@ from .types import (
     ActionInvoke,
     ActionKey,
     ActionScroll,
+    ActionSelect,
+    ActionToggle,
     ActionType,
 )
 
@@ -174,6 +176,19 @@ def _from_dict(obj: dict[str, Any], raw: str) -> Action:
                 target=int(obj.get("target", -1)),
                 direction=str(obj.get("direction", "down")).lower(),  # type: ignore[arg-type]
                 amount=int(obj.get("amount", 3)),
+                reason=reason,
+            )
+
+        if action_name in {"select", "choose", "pick", "dropdown"}:
+            return ActionSelect(
+                target=int(obj["target"]),
+                text=str(obj.get("text", obj.get("value", obj.get("option", "")))),
+                reason=reason,
+            )
+
+        if action_name in {"toggle", "check", "uncheck", "checkbox"}:
+            return ActionToggle(
+                target=int(obj["target"]),
                 reason=reason,
             )
 

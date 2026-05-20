@@ -38,6 +38,8 @@ from .launcher import AppLaunchError, AppLauncher
 from .logger import RunLogger
 from .observer import Observer
 from .operator import Operator
+from .verification import Verifier
+from .wait import SmartWait
 
 
 def _parse_args() -> argparse.Namespace:
@@ -79,6 +81,30 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, help="Override AGENT_MAX_STEPS for this run")
     parser.add_argument("--delay", type=float, help="Override AGENT_STEP_DELAY_SEC for this run (seconds)")
     parser.add_argument("--no-countdown", action="store_true", help="Skip the startup countdown")
+    parser.add_argument(
+        "--profile",
+        choices=["default", "complex"],
+        help="Observation filter profile: 'complex' raises caps for busy WPF/EHR screens",
+    )
+    parser.add_argument(
+        "--ocr",
+        action="store_true",
+        help="Enable OCR fallback for unnamed buttons / custom controls (requires winsdk or pytesseract)",
+    )
+    parser.add_argument(
+        "--no-smart-wait",
+        dest="smart_wait",
+        action="store_false",
+        default=None,
+        help="Disable the post-action stabilization wait (legacy behavior)",
+    )
+    parser.add_argument(
+        "--no-verify",
+        dest="verify",
+        action="store_false",
+        default=None,
+        help="Disable post-action verification + outcome-based stuck detection",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Show DEBUG-level logs")
     return parser.parse_args()
 
@@ -108,6 +134,18 @@ def main() -> int:
         overrides["app_launch_wait_sec"] = args.app_wait
     if args.close_on_done is not None:
         overrides["app_close_on_done"] = args.close_on_done
+    if args.profile is not None:
+        overrides["som_filter_profile"] = args.profile
+        # 'complex' profile bumps caps to fit busy WPF / EHR screens.
+        if args.profile == "complex":
+            overrides["som_max_elements"] = max(cfg.som_max_elements, 100)
+            overrides["som_hard_max_elements"] = max(cfg.som_hard_max_elements, 180)
+    if args.ocr:
+        overrides["som_ocr_enabled"] = True
+    if args.smart_wait is False:
+        overrides["agent_smart_wait_enabled"] = False
+    if args.verify is False:
+        overrides["agent_verification_enabled"] = False
     if overrides:
         from dataclasses import replace
         cfg = replace(cfg, **overrides)
@@ -133,10 +171,27 @@ def main() -> int:
     observer = Observer(
         min_element_size=cfg.som_min_element_size,
         max_elements=cfg.som_max_elements,
+        hard_max_elements=cfg.som_hard_max_elements,
+        depth_limit=cfg.som_filter_depth_limit,
+        skip_disabled=cfg.som_filter_skip_disabled,
+        dynamic_cap=cfg.som_dynamic_cap,
+        filter_profile=cfg.som_filter_profile,
+        ocr_enabled=cfg.som_ocr_enabled,
+        ocr_max_calls=cfg.som_ocr_max_calls,
     )
     annotator = Annotator(max_screenshot_width=cfg.agent_screenshot_max_width)
     operator = Operator(post_action_delay_sec=cfg.agent_step_delay_sec / 2)
     run_logger = RunLogger(cfg.log_file)
+
+    smart_wait = (
+        SmartWait(
+            timeout_sec=cfg.agent_smart_wait_timeout_sec,
+            stable_ms=cfg.agent_smart_wait_stable_ms,
+        )
+        if cfg.agent_smart_wait_enabled
+        else None
+    )
+    verifier = Verifier(enabled=cfg.agent_verification_enabled) if cfg.agent_verification_enabled else None
 
     if cfg.web_ui_enabled:
         try:
@@ -159,6 +214,8 @@ def main() -> int:
         annotator=annotator,
         operator=operator,
         run_logger=run_logger,
+        smart_wait=smart_wait,
+        verifier=verifier,
     )
 
     def _on_sigint(_signum, _frame) -> None:
