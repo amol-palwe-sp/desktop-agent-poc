@@ -60,6 +60,7 @@ _INTERACTABLE_CONTROL_TYPES: frozenset[str] = frozenset({
     "RadioButtonControl",
     "TabControl",
     "TabItemControl",
+    "TreeControl",      # SysTreeView32 in MMC (the tree container itself)
     "TreeItemControl",
     "TextControl",
     "DocumentControl",
@@ -70,6 +71,17 @@ _INTERACTABLE_CONTROL_TYPES: frozenset[str] = frozenset({
     "SliderControl",
     "SpinnerControl",
 })
+
+# Control types that use a relaxed minimum-size threshold so that MMC
+# SysTreeView32 / SysListView32 rows (which can be as short as 4px in UIA)
+# are not filtered out by the default 8px floor.
+_SMALL_ELEMENT_CONTROL_TYPES: frozenset[str] = frozenset({
+    "TreeItemControl",
+    "TreeControl",
+    "ListItemControl",
+    "ListControl",
+})
+_MMC_MIN_ELEMENT_SIZE = 4
 
 # Control types that count as "interactable for ranking" (excludes static Text)
 _HIGH_VALUE_TYPES: frozenset[str] = frozenset({
@@ -199,6 +211,15 @@ class Observer:
         # Lazy OCR helper — only built if enabled and on first use.
         self._ocr = None
 
+        # REQ-4: last-known foreground window for MMC focus-loss fallback.
+        # After any action in an MMC snap-in, GetForegroundControl() can
+        # transiently return the Desktop (Progman), making all MMC elements
+        # appear as background and causing the dynamic cap to drop them.
+        # We remember the last real foreground so we can reinstate it when
+        # the Desktop steals the foreground momentarily.
+        self._last_fg_top = None  # UIA control object
+        self._last_fg_window_name: str = ""
+
     # ── public API ───────────────────────────────────────────────────────────
 
     def observe(self, *, goal: str | None = None) -> Observation:
@@ -322,6 +343,27 @@ class Observer:
             return [], 0, ""
 
         fg_top, fg_window_name = _resolve_foreground_top_level(auto)
+
+        # REQ-4: MMC focus-loss fallback.
+        # When the Desktop (Progman/WorkerW) becomes the "foreground" after an
+        # MMC action, treat the last known real window as foreground — provided
+        # it is still visible on screen.
+        if _is_desktop_foreground(fg_top) and self._last_fg_top is not None:
+            if _is_window_still_visible(self._last_fg_top):
+                logger.debug(
+                    "Foreground is Desktop — reinstating last known fg window: '%s'",
+                    self._last_fg_window_name,
+                )
+                fg_top = self._last_fg_top
+                fg_window_name = self._last_fg_window_name
+            else:
+                # Previous window is gone; clear stale cache.
+                self._last_fg_top = None
+                self._last_fg_window_name = ""
+        elif fg_top is not None and fg_window_name:
+            # Update cache with the current real foreground.
+            self._last_fg_top = fg_top
+            self._last_fg_window_name = fg_window_name
 
         collected: list[UIAElement] = []
         visited = 0
@@ -452,10 +494,29 @@ class Observer:
             left=int(r.left), top=int(r.top), right=int(r.right), bottom=int(r.bottom),
         )
 
-        # Broken UIA — (0,0,0,0)
+        # Degenerate rect (0,0,0,0) — common in MMC SysTreeView32/SysListView32.
+        # Try the parent control's rect as a fallback instead of discarding.
         if rect.width <= 0 or rect.height <= 0:
-            return None
-        if rect.width < self.min_element_size or rect.height < self.min_element_size:
+            try:
+                pr = node.GetParentControl().BoundingRectangle
+                if pr is not None and pr.width() > 0 and pr.height() > 0:
+                    rect = BoundingRect(
+                        left=int(pr.left), top=int(pr.top),
+                        right=int(pr.right), bottom=int(pr.bottom),
+                    )
+                else:
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+
+        # Relaxed minimum size for MMC tree/list controls whose UIA rows are
+        # reported smaller than the general 8px floor.
+        min_size = (
+            _MMC_MIN_ELEMENT_SIZE
+            if control_type in _SMALL_ELEMENT_CONTROL_TYPES
+            else self.min_element_size
+        )
+        if rect.width < min_size or rect.height < min_size:
             return None
 
         # Fully off the primary monitor
@@ -539,8 +600,15 @@ class Observer:
         buckets: dict[tuple[str, str], list[UIAElement]] = {}
         for el in elements:
             # Skip disabled unless the goal explicitly references this element.
+            # Exception: tree/list items in MMC (and many Win32 apps) report
+            # IsEnabled=False for every unselected row — they ARE clickable.
+            # Never drop them based on enabled state alone.
             if self.skip_disabled and not el.is_enabled:
-                if not _is_goal_relevant(el, goal_keywords):
+                if el.control_type in {
+                    "TreeItem", "ListItem", "TreeControl", "ListControl",
+                }:
+                    pass  # always keep — "disabled" here means "not selected"
+                elif not _is_goal_relevant(el, goal_keywords):
                     continue
 
             key = (el.control_type, el.name.lower())
@@ -952,6 +1020,46 @@ def _resolve_foreground_top_level(auto) -> tuple[object | None, str]:
     if top is None:
         return None, ""
     return top, _window_title(top)
+
+
+# Desktop / shell class names that indicate the foreground is not a real app
+# window but the Windows shell surface (Progman = desktop wallpaper process,
+# WorkerW = background worker, Program Manager = taskbar/desktop manager).
+_DESKTOP_CLASS_NAMES: frozenset[str] = frozenset({
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+})
+_DESKTOP_WINDOW_NAMES: frozenset[str] = frozenset({
+    "Program Manager",
+    "Desktop",
+})
+
+
+def _is_desktop_foreground(fg_top) -> bool:
+    """Return True if the foreground control is the Windows shell desktop surface."""
+    if fg_top is None:
+        return True  # no foreground at all — treat as "desktop stole focus"
+    try:
+        cls = (fg_top.ClassName or "").strip()
+        name = (fg_top.Name or "").strip()
+        return cls in _DESKTOP_CLASS_NAMES or name in _DESKTOP_WINDOW_NAMES
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_window_still_visible(window) -> bool:
+    """Return True if `window` is a live, on-screen, non-offscreen UIA control."""
+    try:
+        if bool(window.IsOffscreen):
+            return False
+        r = window.BoundingRectangle
+        if r is None:
+            return False
+        return r.width() > 0 and r.height() > 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _is_same_top_level_window(window, fg_top) -> bool:

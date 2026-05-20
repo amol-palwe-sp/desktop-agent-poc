@@ -113,6 +113,8 @@ class DesktopAgent:
 
         self._startup_countdown()
 
+        _zero_elem_reobserve_budget = 3  # max re-observe attempts per zero-elements episode
+
         for step in range(1, self.config.agent_max_steps + 1):
             if self._stop_requested:
                 return self._finalize("error", step - 1, "Stopped by user")
@@ -128,6 +130,40 @@ class DesktopAgent:
                 logger.error("Observation failed: %s", exc)
                 self.run_logger.log("step_error", step=step, phase="observe", error=str(exc))
                 return self._finalize("error", step, f"observe failed: {exc}")
+
+            # REQ-7: Zero-elements guard — if the observer returned nothing and
+            # we had elements on the previous step, re-observe before calling the
+            # model (prevents Win+R loops when MMC loses foreground focus).
+            if len(observation.elements) == 0 and self._prev_element_signatures:
+                for _attempt in range(_zero_elem_reobserve_budget):
+                    logger.warn(
+                        "Observer returned 0 elements (step %d, attempt %d/%d) — "
+                        "waiting 1s and re-observing before calling model.",
+                        step, _attempt + 1, _zero_elem_reobserve_budget,
+                    )
+                    self.run_logger.log(
+                        "zero_elements_reobserve", step=step, attempt=_attempt + 1,
+                    )
+                    time.sleep(1.0)
+                    try:
+                        observation = self.observer.observe(goal=self.goal)
+                        self._diff_against_prev(observation)
+                        observation = self.annotator.annotate(observation)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error("Re-observe failed: %s", exc)
+                        break
+                    if len(observation.elements) > 0:
+                        logger.info(
+                            "Re-observe recovered %d elements on attempt %d.",
+                            len(observation.elements), _attempt + 1,
+                        )
+                        break
+                else:
+                    logger.warn(
+                        "Still 0 elements after %d re-observe attempts — "
+                        "passing empty screen to model to decide.",
+                        _zero_elem_reobserve_budget,
+                    )
 
             if self.config.save_annotated_screenshots:
                 self._save_artifact(step, observation.annotated_png)
@@ -315,6 +351,14 @@ class DesktopAgent:
                 result_msg,
                 outcome_tag,
             ))
+
+            # REQ-6: If the action result contained a stale-handle error, skip
+            # the inter-step sleep and force an immediate re-observation so the
+            # agent gets a fresh element list rather than acting on dead handles.
+            if "stale" in result_msg.lower():
+                logger.warn("Stale handle detected in step %d result — skipping sleep and re-observing.", step)
+                self.run_logger.log("stale_handle_reobserve", step=step, result=result_msg)
+                continue
 
             time.sleep(self.config.agent_step_delay_sec)
 

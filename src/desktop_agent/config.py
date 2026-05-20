@@ -124,7 +124,7 @@ def load_config() -> Config:
         web_ui_port=_int("WEB_UI_PORT", 8765),
         app_path=(os.getenv("APP_PATH") or None),
         app_args=_split_args(os.getenv("APP_ARGS", "")),
-        app_launch_wait_sec=_float("APP_LAUNCH_WAIT_SEC", 2.0),
+        app_launch_wait_sec=_float("APP_LAUNCH_WAIT_SEC", 3.0),
         app_close_on_done=_bool("APP_CLOSE_ON_DONE", False),
     )
 

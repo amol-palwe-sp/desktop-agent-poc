@@ -104,7 +104,15 @@ class Operator:
 
         try:
             if not bool(handle.IsEnabled):
-                return f"action skipped: element [{target}] '{element.name}' is disabled"
+                # MMC (and some Win32) tree/list controls report IsEnabled=False
+                # for every item that is not the *currently selected* row.
+                # The items are fully clickable — "disabled" here means
+                # "not selected", not "not interactable".  Skipping them would
+                # make the entire MMC tree inaccessible.
+                if element.control_type not in {
+                    "TreeItem", "ListItem", "TreeControl", "ListControl",
+                }:
+                    return f"action skipped: element [{target}] '{element.name}' is disabled"
         except Exception:  # noqa: BLE001
             # IsEnabled probe failing doesn't necessarily mean the handle is
             # dead — we already passed the Name probe. Fall through.
@@ -304,9 +312,28 @@ class Operator:
         element = lookup.get(target) if target >= 0 else None
 
         if element is not None:
-            # Try UIA LegacyIAccessiblePattern.DoDefaultAction first — this is
-            # the semantic equivalent of a double-click for TreeItems and ListItems
-            # in many Win32 applications.
+            # MMC TreeItems (SysTreeView32) must be *selected* before they will
+            # respond to a double-click.  An unselected TreeItem reports
+            # IsEnabled=False and often ignores double-click input entirely.
+            # Strategy: single-click to select/focus first, brief pause, then
+            # attempt the semantic DoDefaultAction; fall back to raw double-click.
+            if element.control_type == "TreeItem":
+                cx, cy = element.rect.center
+                self._click_xy_raw(cx, cy)
+                time.sleep(0.25)
+                if self._try_uia_legacy_default_action(element):
+                    self._sleep_after()
+                    return (
+                        f"double-clicked [{target}] '{element.name}' "
+                        f"via click-select + LegacyIAccessible DoDefaultAction"
+                    )
+                self._double_click_xy_raw(cx, cy)
+                self._sleep_after()
+                return f"double-clicked [{target}] '{element.name}' via click-select + pyautogui"
+
+            # For all other element types try the semantic UIA path first —
+            # it is the correct equivalent of a double-click for ListItems and
+            # hyperlinks in many Win32 applications.
             if self._try_uia_legacy_default_action(element):
                 self._sleep_after()
                 return f"double-clicked [{target}] '{element.name}' via LegacyIAccessible DoDefaultAction"

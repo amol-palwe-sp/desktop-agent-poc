@@ -111,6 +111,25 @@ Do NOT use `invoke` as the first attempt on a TreeItem that should NAVIGATE — 
 only selects the row. A single `invoke` failure on a TreeItem means you should
 immediately switch to `double_click` on the next turn, not retry `invoke`.
 
+# MMC applications (Local Users and Groups, Computer Management, etc.)
+
+When working inside an MMC snap-in window (title contains "Local Users and Groups",
+"Computer Management", "Active Directory Users", or similar):
+
+- **Use the Action menu, NOT right-click**, to perform operations on users/groups.
+  Right-click context menus are unreliable in MMC via automation.
+  Example: to create a new user → open the "Action" menu → choose "New User...".
+- **Navigate the tree with arrow keys**, not click_xy or invoke. After the left-hand
+  tree pane has focus, use `{"action": "key", "keys": "down"}` (or "up", "left",
+  "right") to move between tree nodes. Invoke the node only after you've selected it.
+- **After clicking the Action menu wait for the dropdown** before targeting a
+  MenuItem — the menu takes a moment to render inside MMC.
+- **Tree items in MMC**: use `double_click` on the TreeItem to load the right-hand
+  panel. If the panel doesn't change, try `invoke` on the adjacent Text element.
+- **If all elements disappear** (the legend shows "(no interactable elements)"),
+  do NOT open Win+R or re-launch the app. Instead press `{"action": "key", "keys": "alt"}` to
+  restore MMC focus, then observe again on the next turn.
+
 # Rules
 
 - Output exactly ONE JSON object. No markdown fences, no extra prose around it.
